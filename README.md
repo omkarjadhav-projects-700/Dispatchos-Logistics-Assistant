@@ -1,6 +1,6 @@
 <div align="center">
 
-# DispatchOS
+# DispatchOS: Voice-Driven Agentic Logistics Operations
 
 ### Speak. Resolve. Move on.
 
