@@ -1,0 +1,57 @@
+# Secrets and local credentials
+.env
+.env.*
+!.env.example
+postgres-passowrd.txt
+postgres-password.txt
+*password*
+*passowrd*
+*credential*.json
+*credentials*.json
+application_default_credentials.json
+service-account*.json
+*service-account*.json
+credentials/
+secrets/
+.secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Private hackathon material and local validation state
+docs/
+.docker-config-validation/
+.gcloud/
+
+# Python environments, caches, and test output
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Frontend dependencies and generated build output
+node_modules/
+frontend/node_modules/
+frontend/dist/
+npm-debug.log*
+
+# Local databases, backups, and logs
+dispatchos.db
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.log
+
+# Editor and operating-system files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

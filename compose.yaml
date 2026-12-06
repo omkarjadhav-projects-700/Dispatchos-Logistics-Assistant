@@ -1,0 +1,50 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: dispatchos
+      POSTGRES_USER: dispatchos
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the ignored .env file}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - dispatchos-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dispatchos -d dispatchos"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in the ignored .env file}
+      APP_ENV: development
+      APP_ALLOWED_HOSTS: localhost,127.0.0.1
+      APP_ORIGIN: ${APP_ORIGIN:-}
+      AUTO_MIGRATE: "true"
+      SEED_DEMO_DATA: "true"
+      GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
+      GOOGLE_CLOUD_LOCATION: ${GOOGLE_CLOUD_LOCATION:-us-central1}
+      GOOGLE_GENAI_USE_VERTEXAI: "true"
+      GEMINI_LIVE_MODEL: gemini-3.8-live
+      PORT: 8080
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/google-adc.json
+    volumes:
+      - type: bind
+        source: ${GOOGLE_ADC_FILE:?Set GOOGLE_ADC_FILE in the ignored .env file}
+        target: /run/secrets/google-adc.json
+        read_only: true
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  dispatchos-postgres:

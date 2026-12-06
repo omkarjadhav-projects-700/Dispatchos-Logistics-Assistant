@@ -1,0 +1,14 @@
+/* Waveform bars stay in CSS so the strict style-src policy needs no inline styles. */
+.voice-wave i {
+  display: block;
+  width: 3px;
+  height: 9px;
+  background: #8fb89a;
+  border-radius: 99px;
+  transform-origin: center;
+}
+
+.voice-wave i:nth-child(5n + 1) { height: 7px; }
+.voice-wave i:nth-child(5n + 2) { height: 14px; }
+.voice-wave i:nth-child(5n + 3) { height: 22px; background: #c0e68a; }
+.voice-wave i:nth-child(5n + 4) { height: 11px; }
