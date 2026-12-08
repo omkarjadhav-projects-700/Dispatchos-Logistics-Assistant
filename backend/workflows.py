@@ -13,9 +13,11 @@ from .db import (
     PendingAction,
     SessionLocal,
     Shipment,
+    retry_transient_database_operation,
 )
 
 
+@retry_transient_database_operation
 def lookup_shipment(actor_id: str, shipment_id: str) -> dict:
     with SessionLocal() as session:
         shipment = session.get(Shipment, shipment_id.strip().upper())
@@ -35,6 +37,7 @@ def lookup_shipment(actor_id: str, shipment_id: str) -> dict:
         }
 
 
+@retry_transient_database_operation
 def shipment_references(actor_id: str) -> list[str]:
     """Return reference IDs assigned to this demo executive for voice grounding."""
     with SessionLocal() as session:
@@ -111,6 +114,7 @@ def prepare_damage(actor_id: str, shipment_id: str, description: str) -> dict:
         }
 
 
+@retry_transient_database_operation
 def confirm_action(actor_id: str, pending_action_id: str) -> dict:
     with SessionLocal.begin() as session:
         action = session.scalar(
@@ -182,6 +186,7 @@ def confirm_action(actor_id: str, pending_action_id: str) -> dict:
         return result
 
 
+@retry_transient_database_operation
 def dashboard_data() -> dict:
     with SessionLocal() as session:
         shipments = list(session.scalars(select(Shipment).order_by(Shipment.updated_at.desc())))

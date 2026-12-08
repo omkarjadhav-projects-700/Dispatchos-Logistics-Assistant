@@ -127,8 +127,10 @@ def test_signed_demo_session_rejects_tampering_and_expiry():
     token, issued = issue_demo_session("exec-07", key, now=1000)
 
     assert verify_demo_session(token, key, now=1001) == issued
+    payload, signature = token.split(".", 1)
+    tampered_signature = ("A" if signature[0] != "A" else "B") + signature[1:]
     with pytest.raises(ValueError):
-        verify_demo_session(token[:-1] + ("A" if token[-1] != "A" else "B"), key, now=1001)
+        verify_demo_session(f"{payload}.{tampered_signature}", key, now=1001)
     with pytest.raises(ValueError):
         verify_demo_session(token, key, now=issued.expires_at)
 
@@ -174,6 +176,108 @@ def test_successful_action_uses_session_actor_for_assignment_check(client):
     assert response.status_code == 200
     assert response.json()["ok"] is False
     assert "not assigned" in response.json()["message"]
+
+
+def test_reschedule_confirmation_persists_and_is_idempotent(client):
+    session = client.post(
+        "/api/demo/session",
+        json={"user_id": "exec-07"},
+        headers={"Origin": "http://testserver"},
+    )
+    assert session.status_code == 200
+    headers = {
+        "Origin": "http://testserver",
+        "X-CSRF-Token": session.json()["csrf_token"],
+    }
+
+    prepared = client.post(
+        "/api/actions/prepare",
+        json={
+            "workflow": "reschedule",
+            "shipment_id": "SH-504",
+            "detail": "Recipient unavailable",
+        },
+        headers=headers,
+    )
+    assert prepared.status_code == 200
+    pending_action_id = prepared.json()["pending_action_id"]
+
+    confirmed = client.post(
+        "/api/actions/confirm",
+        json={"pending_action_id": pending_action_id},
+        headers=headers,
+    )
+    assert confirmed.status_code == 200
+    assert confirmed.json()["ok"] is True
+
+    replayed = client.post(
+        "/api/actions/confirm",
+        json={"pending_action_id": pending_action_id},
+        headers=headers,
+    )
+    assert replayed.status_code == 200
+    assert replayed.json()["already_applied"] is True
+
+    dashboard = client.get("/api/bootstrap")
+    assert dashboard.status_code == 200
+    shipment = next(item for item in dashboard.json()["shipments"] if item["id"] == "SH-504")
+    assert shipment["status"] == "rescheduled"
+    reschedule_events = [
+        event for event in dashboard.json()["audit"]
+        if event["shipment_id"] == "SH-504" and event["event_type"] == "rescheduled"
+    ]
+    assert len(reschedule_events) == 1
+
+
+def test_damage_confirmation_persists_and_is_idempotent(client):
+    session = client.post(
+        "/api/demo/session",
+        json={"user_id": "exec-07"},
+        headers={"Origin": "http://testserver"},
+    )
+    assert session.status_code == 200
+    headers = {
+        "Origin": "http://testserver",
+        "X-CSRF-Token": session.json()["csrf_token"],
+    }
+
+    prepared = client.post(
+        "/api/actions/prepare",
+        json={
+            "workflow": "damage",
+            "shipment_id": "SH-504",
+            "detail": "Parcel packaging is visibly damaged",
+        },
+        headers=headers,
+    )
+    assert prepared.status_code == 200
+    pending_action_id = prepared.json()["pending_action_id"]
+
+    confirmed = client.post(
+        "/api/actions/confirm",
+        json={"pending_action_id": pending_action_id},
+        headers=headers,
+    )
+    assert confirmed.status_code == 200
+    assert confirmed.json()["ok"] is True
+
+    replayed = client.post(
+        "/api/actions/confirm",
+        json={"pending_action_id": pending_action_id},
+        headers=headers,
+    )
+    assert replayed.status_code == 200
+    assert replayed.json()["already_applied"] is True
+
+    dashboard = client.get("/api/bootstrap")
+    assert dashboard.status_code == 200
+    shipment = next(item for item in dashboard.json()["shipments"] if item["id"] == "SH-504")
+    assert shipment["status"] == "on_hold"
+    damage_events = [
+        event for event in dashboard.json()["audit"]
+        if event["shipment_id"] == "SH-504" and event["event_type"] == "damage_reported"
+    ]
+    assert len(damage_events) == 1
 
 
 def test_pending_action_cannot_be_confirmed_by_another_demo_persona(client):

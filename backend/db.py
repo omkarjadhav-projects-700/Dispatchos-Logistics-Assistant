@@ -1,9 +1,15 @@
+import logging
 import os
+import random
+import time
 from datetime import date, datetime, timedelta, timezone
+from functools import wraps
+from typing import Callable, TypeVar
 from uuid import uuid4
 
 from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, create_engine, select
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError, TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.types import JSON
 
@@ -112,8 +118,75 @@ def _database_url() -> str:
     return url
 
 
-engine = create_engine(_database_url(), pool_pre_ping=True, pool_size=3, max_overflow=0)
+LOGGER = logging.getLogger("dispatchos.database")
+T = TypeVar("T")
+
+_url = _database_url()
+_engine_options = {
+    "pool_pre_ping": True,
+    "pool_recycle": 1800,
+    "pool_timeout": 5,
+    "pool_size": 3,
+    "max_overflow": 0,
+}
+if _url.startswith("postgresql+psycopg://"):
+    _engine_options["connect_args"] = {"connect_timeout": 5}
+
+engine = create_engine(_url, **_engine_options)
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+
+
+def is_transient_database_error(exc: BaseException) -> bool:
+    """Identify connection loss and pool timeouts, not SQL/data errors."""
+    if isinstance(exc, SQLAlchemyTimeoutError):
+        return True
+    if isinstance(exc, DBAPIError):
+        if exc.connection_invalidated:
+            return True
+        original = exc.orig
+        sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+        if isinstance(sqlstate, str):
+            return sqlstate.startswith("08") or sqlstate in {"57P01", "57P02", "57P03"}
+        return isinstance(exc, (OperationalError, InterfaceError))
+    return False
+
+
+def retry_transient_database_call(operation: Callable[[], T], attempts: int = 3) -> T:
+    """Retry a whole read or explicitly idempotent operation after a disconnect.
+
+    Callers must not use this for non-idempotent writes. Each retry gets a new
+    SQLAlchemy session/transaction through the operation callback.
+    """
+    for attempt in range(attempts):
+        try:
+            return operation()
+        except (DBAPIError, SQLAlchemyTimeoutError) as exc:
+            if not is_transient_database_error(exc) or attempt + 1 >= attempts:
+                raise
+            LOGGER.warning(
+                "Transient database connection failure; retrying operation (%d/%d, %s)",
+                attempt + 1,
+                attempts - 1,
+                type(exc).__name__,
+            )
+            engine.dispose()
+            time.sleep(min(0.2 * (2**attempt), 1.0) + random.uniform(0.0, 0.1))
+    raise RuntimeError("Database retry loop exited unexpectedly.")
+
+
+def retry_transient_database_operation(operation: Callable[..., T]) -> Callable[..., T]:
+    """Decorator for read-only or idempotent database operations only."""
+    @wraps(operation)
+    def wrapped(*args, **kwargs):
+        return retry_transient_database_call(lambda: operation(*args, **kwargs))
+
+    return wrapped
+
+
+@retry_transient_database_operation
+def get_demo_user(user_id: str) -> "DemoUser | None":
+    with SessionLocal() as session:
+        return session.get(DemoUser, user_id)
 
 
 def initialize_database() -> None:

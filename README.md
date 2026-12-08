@@ -125,6 +125,13 @@ Open [http://localhost:8080](http://localhost:8080). The app and PostgreSQL port
 - Notifications are sample records in the application. No SMS, email, or carrier integration is connected.
 - This is a hardened hackathon prototype, not a production logistics system. A real deployment needs identity-backed access, production monitoring, operational integrations, and a cost review.
 
+## Database interruption behavior
+
+- SQLAlchemy validates pooled connections on checkout, recycles older connections, and uses bounded connection/pool timeouts. Read-only operations and the idempotent confirmation operation retry brief disconnects with short exponential backoff.
+- If Cloud SQL is still unavailable, the API returns `503 Service Unavailable` with `Retry-After`; the web client retries reads and idempotent requests only. It does not automatically replay action preparation.
+- `/api/health` is a liveness check that stays independent of PostgreSQL. `/api/ready` checks the database and is used by the local Compose health check.
+- Cloud SQL maintenance can still make the database unavailable for several minutes. During that window, reads and writes requiring PostgreSQL may fail; after the instance returns, pooled connections are recreated. This prototype does not provide database high availability or zero-downtime writes.
+
 ## Repository layout
 
 ```text

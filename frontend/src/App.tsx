@@ -48,14 +48,42 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   if (method !== 'GET' && path !== '/api/demo/session' && csrfToken) {
     headers.set('X-CSRF-Token', csrfToken)
   }
-  const response = await fetch(path, {
-    ...init,
-    credentials: 'same-origin',
-    headers,
-  })
-  const body = await response.json()
-  if (!response.ok) throw new Error(body.detail || 'Request failed')
-  return body as T
+  // Reads and these two idempotent POSTs can be retried after a brief DB disconnect.
+  // Never automatically replay action preparation, which creates a pending action.
+  const retryable = method === 'GET' || (
+    method === 'POST' && (path === '/api/demo/session' || path === '/api/actions/confirm')
+  )
+  const maxAttempts = retryable ? 3 : 1
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let response: Response
+    try {
+      response = await fetch(path, {
+        ...init,
+        credentials: 'same-origin',
+        headers,
+      })
+    } catch (error) {
+      if (!retryable || attempt + 1 >= maxAttempts) throw error
+      await new Promise(resolve => window.setTimeout(resolve, 250 * (2 ** attempt) + Math.random() * 150))
+      continue
+    }
+
+    if (response.status === 503 && retryable && attempt + 1 < maxAttempts) {
+      const retryAfter = Number(response.headers.get('Retry-After'))
+      const delay = Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.min(retryAfter * 1000, 5000)
+        : 250 * (2 ** attempt)
+      await new Promise(resolve => window.setTimeout(resolve, delay + Math.random() * 150))
+      continue
+    }
+
+    const body = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(body.detail || 'Request failed')
+    return body as T
+  }
+
+  throw new Error('The data service is temporarily unavailable. Please retry shortly.')
 }
 
 function timeAgo(value: string) {

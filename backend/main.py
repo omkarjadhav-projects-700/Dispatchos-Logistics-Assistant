@@ -15,12 +15,19 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError, TimeoutError as SQLAlchemyTimeoutError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .db import DemoUser, SessionLocal, initialize_database
+from .db import (
+    SessionLocal,
+    get_demo_user,
+    initialize_database,
+    is_transient_database_error,
+)
 from . import workflows
 from .migrate import upgrade as upgrade_database
 from .security import (
@@ -156,6 +163,28 @@ allowed_hosts = [
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
 
 
+async def database_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    route = request.scope.get("route")
+    route_name = getattr(route, "path", "unknown")
+    if is_transient_database_error(exc):
+        LOGGER.warning("Transient database failure on route=%s type=%s", route_name, type(exc).__name__)
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "The data service is temporarily unavailable. Refresh before retrying a change."},
+            headers={"Retry-After": "2", "Cache-Control": "no-store"},
+        )
+    LOGGER.error("Database operation failed on route=%s type=%s", route_name, type(exc).__name__)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "The database request could not be completed."},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+app.add_exception_handler(DBAPIError, database_error_handler)
+app.add_exception_handler(SQLAlchemyTimeoutError, database_error_handler)
+
+
 def _validate_production_config() -> None:
     if os.getenv("APP_ENV", "development").lower() != "production":
         return
@@ -266,14 +295,22 @@ class DemoSessionRequest(BaseModel):
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
+    # Liveness must not depend on Cloud SQL; a brief DB outage should not restart the app.
     return {"status": "ok", "service": "dispatchos"}
+
+
+@app.get("/api/ready")
+def readiness() -> dict[str, str]:
+    # This is a separate dependency check for local monitoring and future probes.
+    with SessionLocal() as session:
+        session.execute(text("SELECT 1"))
+    return {"status": "ready", "service": "dispatchos"}
 
 
 @app.post("/api/demo/session")
 def create_demo_session(payload: DemoSessionRequest, request: Request, response: Response) -> dict[str, Any]:
     _require_same_origin(request)
-    with SessionLocal() as session:
-        user = session.get(DemoUser, payload.user_id)
+    user = get_demo_user(payload.user_id)
     if not user or user.role != "executive":
         raise HTTPException(status_code=400, detail="Choose a seeded delivery executive.")
     if not rate_limiter.allow(f"demo-session:{user.id}", limit=30, period_seconds=600):
@@ -301,11 +338,10 @@ def create_demo_session(payload: DemoSessionRequest, request: Request, response:
 
 @app.get("/api/bootstrap")
 def bootstrap(principal: DemoPrincipal = Depends(get_demo_principal)) -> dict[str, Any]:
-    with SessionLocal() as session:
-        user = session.get(DemoUser, principal.user_id)
-        if not user or user.role != "executive":
-            raise HTTPException(status_code=401, detail="Demo session is no longer valid.")
-        return {"user": {"id": user.id, "name": user.name}, "csrf_token": principal.csrf_token, **workflows.dashboard_data()}
+    user = get_demo_user(principal.user_id)
+    if not user or user.role != "executive":
+        raise HTTPException(status_code=401, detail="Demo session is no longer valid.")
+    return {"user": {"id": user.id, "name": user.name}, "csrf_token": principal.csrf_token, **workflows.dashboard_data()}
 
 
 @app.post("/api/actions/prepare")
@@ -332,25 +368,42 @@ def commit_action(
     return workflows.confirm_action(principal.user_id, str(payload.pending_action_id))
 
 
+async def _voice_database_tool(name: str, operation, *args) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(operation, *args)
+    except Exception as exc:
+        if not is_transient_database_error(exc):
+            raise
+        LOGGER.warning("Voice database tool unavailable tool=%s type=%s", name, type(exc).__name__)
+        return {
+            "ok": False,
+            "retryable": True,
+            "message": (
+                "The shipment data service is temporarily unavailable. Do not say the action succeeded. "
+                "Ask the executive to check Activity before repeating a change, then retry shortly."
+            ),
+        }
+
+
 def _agent_for_user(assigned_shipment_ids: list[str]):
     from google.adk.agents import LlmAgent
     from google.adk.tools import ToolContext
 
     async def lookup_shipment_tool(shipment_id: str, tool_context: ToolContext) -> dict:
         """Verify a shipment reference and its assignment to the current executive."""
-        return await asyncio.to_thread(workflows.lookup_shipment, tool_context.state["demo_user_id"], shipment_id)
+        return await _voice_database_tool("lookup", workflows.lookup_shipment, tool_context.state["demo_user_id"], shipment_id)
 
     async def prepare_reschedule_tool(shipment_id: str, reason: str, tool_context: ToolContext) -> dict:
         """Find an available slot and prepare a failed-delivery reschedule for explicit confirmation."""
-        return await asyncio.to_thread(workflows.prepare_reschedule, tool_context.state["demo_user_id"], shipment_id, reason)
+        return await _voice_database_tool("prepare_reschedule", workflows.prepare_reschedule, tool_context.state["demo_user_id"], shipment_id, reason)
 
     async def prepare_damage_report_tool(shipment_id: str, description: str, tool_context: ToolContext) -> dict:
         """Prepare a damage incident and parcel hold for explicit confirmation."""
-        return await asyncio.to_thread(workflows.prepare_damage, tool_context.state["demo_user_id"], shipment_id, description)
+        return await _voice_database_tool("prepare_damage", workflows.prepare_damage, tool_context.state["demo_user_id"], shipment_id, description)
 
     async def confirm_action_tool(pending_action_id: str, tool_context: ToolContext) -> dict:
         """Commit a previously prepared action only after the executive clearly confirms it."""
-        return await asyncio.to_thread(workflows.confirm_action, tool_context.state["demo_user_id"], pending_action_id)
+        return await _voice_database_tool("confirm_action", workflows.confirm_action, tool_context.state["demo_user_id"], pending_action_id)
 
     reference_list = ", ".join(assigned_shipment_ids) or "none"
     return LlmAgent(
@@ -381,7 +434,9 @@ def _agent_for_user(assigned_shipment_ids: list[str]):
             "delivery slot clearly, then wait for an explicit spoken confirmation. Call confirm_action_tool only after "
             "clear affirmative consent; if the user declines, do not confirm. Never claim an action is complete unless "
             "the tool returns ok=true. Never invent shipment, assignment, status, slot, or policy data. If a tool rejects "
-            "an action, explain the result and ask only for information needed to continue. After completion, summarize "
+            "an action, explain the result and ask only for information needed to continue. If a tool returns "
+            "retryable=true, explain that shipment data is temporarily unavailable, do not claim success, and ask the "
+            "executive to check Activity before repeating a change. After completion, summarize "
             "the result and ask whether the user wants to handle another shipment."
         ),
         tools=[lookup_shipment_tool, prepare_reschedule_tool, prepare_damage_report_tool, confirm_action_tool],
@@ -404,8 +459,7 @@ async def voice_socket(websocket: WebSocket) -> None:
 
     await websocket.accept()
     try:
-        with SessionLocal() as db_session:
-            user = db_session.get(DemoUser, principal.user_id)
+        user = get_demo_user(principal.user_id)
         if not user or user.role != "executive":
             await websocket.send_json({"type": "error", "message": "Choose a seeded delivery executive first."})
             await websocket.close(code=1008)
@@ -538,9 +592,17 @@ async def voice_socket(websocket: WebSocket) -> None:
     except WebSocketDisconnect:
         return
     except Exception as exc:
-        LOGGER.exception("DispatchOS voice session failed")
+        if is_transient_database_error(exc):
+            LOGGER.warning("Voice session database unavailable type=%s", type(exc).__name__)
+            message = "Shipment data is temporarily unavailable. Reconnect shortly and check Activity before repeating a change."
+            close_code = 1013
+        else:
+            LOGGER.exception("DispatchOS voice session failed")
+            message = "Voice session ended unexpectedly. Please reconnect."
+            close_code = 1011
         try:
-            await websocket.send_json({"type": "error", "message": "Voice session ended unexpectedly. Please reconnect."})
+            await websocket.send_json({"type": "error", "message": message})
+            await websocket.close(code=close_code)
         except Exception:
             pass
 
